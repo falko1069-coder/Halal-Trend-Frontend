@@ -70,14 +70,16 @@ const RAW_STOCKS = [
 
 const VALID_TICKERS = RAW_STOCKS.map((s) => s.ticker);
 
+const API_URL = "https://halal-trend-backend.onrender.com/api/stocks";
+
 async function fetchMarketData() {
   try {
-    const res = await fetch(`https://halal-stock-backend.onrender.com/api/stocks`);
+    const res = await fetch(API_URL);
     if (!res.ok) throw new Error("ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้");
     const responseData = await res.json();
     
     if (!responseData.isReady) {
-       throw new Error(`กำลังสแกนงบการเงินและกราฟเข้าคลัง (${responseData.progress}/${responseData.total}) กรุณารอสักครู่...`);
+       throw new Error(`กำลังสแกนงบการเงิน เทรนด์ EMA 50/200 และ RSI เข้าคลัง (${responseData.progress}/${responseData.total}) กรุณารอสักครู่...`);
     }
 
     const realDataArray = responseData.data;
@@ -97,15 +99,27 @@ async function fetchMarketData() {
           supportLevel: realData.supportLevel || 0,
           resistanceLevel: realData.resistanceLevel || 0,
           rsi: realData.rsi || 50,
+          ema20: Number(realData.ema20 || 0),
+          ema50: Number(realData.ema50 || 0),
+          ema200: Number(realData.ema200 || 0),
+          trend: realData.trend || "UNKNOWN",
+          isSuperBuy: Boolean(realData.isSuperBuy),
           debtRatio: realData.debtRatio || 0,
           totalDebt: realData.totalDebt || 0,
           totalAssets: realData.totalAssets || 0,
+          aiSummary: realData.aiSummary || "กำลังติดตามแนวโน้มกราฟและปัจจัยพื้นฐานในรอบถัดไป",
           aiBusiness: realData.aiInsight?.business || "กำลังพัฒนาและขยายฐานรายได้หลักในกลุ่มอุตสาหกรรมอย่างต่อเนื่อง",
           aiRisk: realData.aiInsight?.halalRisk || "กำลังให้ AI ประเมินความเสี่ยงฮาลาล...",
         };
       }
       return { 
-        ...mockStock, 
+        ...mockStock,
+        ema20: 0,
+        ema50: 0,
+        ema200: 0,
+        trend: "UNKNOWN",
+        isSuperBuy: false,
+        aiSummary: "กำลังรอข้อมูลเทรนด์จากเซิร์ฟเวอร์...",
         aiBusiness: "กำลังรอข้อมูลจากฐานข้อมูล...", 
         aiRisk: "กำลังรอการประเมิน..." 
       };
@@ -348,31 +362,76 @@ function getRiskAndPositionPlan(stock, halal, signalStatus, portfolio, holding) 
   };
 }
 
+function getTrendMeta(ema50, ema200) {
+  const gapPercent = ema200 > 0 ? Number((((ema50 - ema200) / ema200) * 100).toFixed(2)) : 0;
+  if (ema50 > 0 && ema200 > 0) {
+    if (ema50 > ema200) {
+      if (gapPercent <= 3.0) {
+        return { trendStatusKey: "EARLY_UP", trendLabel: "⚡ ต้นรอบขาขึ้น", gapPercent, trendRank: 1 };
+      }
+      return { trendStatusKey: "UP", trendLabel: "🟢 ขาขึ้น", gapPercent, trendRank: 2 };
+    } else {
+      if (gapPercent >= -3.0) {
+        return { trendStatusKey: "WARNING", trendLabel: "⚠️ เตือนภัย (Death Cross)", gapPercent, trendRank: 3 };
+      }
+      return { trendStatusKey: "DOWN", trendLabel: "🔴 ขาลง", gapPercent, trendRank: 4 };
+    }
+  }
+  return { trendStatusKey: "UNKNOWN", trendLabel: "รอข้อมูล EMA", gapPercent: 0, trendRank: 5 };
+}
+
 function analyzeStock(stock, portfolio, holdings) {
   const debtRatio = Number(stock.debtRatio);
   const halalStatus = getHalalStatus(debtRatio);
   const signal = getSignal(stock.rsi);
+  const ema50 = Number(stock.ema50 || 0);
+  const ema200 = Number(stock.ema200 || 0);
+  const trendMeta = getTrendMeta(ema50, ema200);
+  const isSuperBuy = Boolean(
+    halalStatus.halal &&
+    (trendMeta.trendStatusKey === "EARLY_UP" || trendMeta.trendStatusKey === "UP") &&
+    stock.rsi <= 35
+  );
   const holding = holdings ? holdings[stock.ticker] : null;
   const plan = getRiskAndPositionPlan(stock, halalStatus.halal, signal.status, portfolio, holding);
-  return { ...stock, debtRatio, ...halalStatus, ...signal, ...plan };
+
+  // คะแนนลำดับความสำคัญสำหรับจัดเรียงสถานะสำคัญขึ้นบนสุด
+  let priorityScore = 0;
+  if (isSuperBuy) priorityScore += 1000;
+  if (trendMeta.trendStatusKey === "EARLY_UP" && halalStatus.halal) priorityScore += 500;
+  if (plan.timingState === "BUY_NOW") priorityScore += 300;
+  if (trendMeta.trendStatusKey === "WARNING") priorityScore += 180;
+  if (trendMeta.trendStatusKey === "UP") priorityScore += 100;
+  priorityScore += Math.round(plan.rrr * 20);
+
+  return {
+    ...stock,
+    debtRatio,
+    ema50,
+    ema200,
+    ...trendMeta,
+    isSuperBuy,
+    priorityScore,
+    ...halalStatus,
+    ...signal,
+    ...plan,
+  };
 }
 
-// คงค่า Active Buy Signals ไว้ครบ พร้อมบอกจำนวนหุ้นที่ถือจริงควบคู่กัน
+// สรุป 4 กล่องสถิติภาพรวม (รวมทั้ง Super Buy, Golden Cross, Buy Now และ Halal)
 function buildQuickStats(analyzedStocks, favCount) {
   const halalCount = analyzedStocks.filter((s) => s.halal).length;
+  const superBuyCount = analyzedStocks.filter((s) => s.isSuperBuy).length;
+  const earlyUpCount = analyzedStocks.filter((s) => s.trendStatusKey === "EARLY_UP" && s.halal).length;
+  const uptrendCount = analyzedStocks.filter((s) => s.trendStatusKey === "EARLY_UP" || s.trendStatusKey === "UP").length;
   const buyNowCount = analyzedStocks.filter((s) => s.timingState === "BUY_NOW").length;
-  const buyCount = analyzedStocks.filter(
-    (s) => s.status === "Buy" || s.status === "Strong Buy"
-  ).length;
   const heldCount = analyzedStocks.filter((s) => s.isHeld).length;
-  const avgDebtRatio =
-    analyzedStocks.reduce((sum, s) => sum + s.debtRatio, 0) / analyzedStocks.length;
 
   return [
-    { label: "Halal Universe", value: `${halalCount}/${analyzedStocks.length}`, sub: `Avg. Debt ${avgDebtRatio.toFixed(1)}% (<33%)`, icon: ShieldCheck },
-    { label: "Buy Right Now", value: `${buyNowCount}`, sub: "ซื้อตอนนี้ได้เลย ไม่ต้องรอกราฟย่อ", icon: Target },
-    { label: "Active Buy Signals", value: `${buyCount}`, sub: heldCount > 0 ? `Strong Buy & Buy · ถือจริง ${heldCount} ตัว` : "Strong Buy & Buy setups", icon: Activity },
-    { label: "Pinned Favorites", value: `${favCount}`, sub: "your custom watchlist", icon: Star },
+    { label: "🔥 SUPER BUY (จังหวะทอง)", value: `${superBuyCount}`, sub: `ขาขึ้น EMA + RSI ≤ 35 · ซื้อเลย ${buyNowCount} ตัว`, icon: Sparkles },
+    { label: "⚡ Golden Cross / ขาขึ้น", value: `${uptrendCount}`, sub: `ต้นรอบขาขึ้น ${earlyUpCount} ตัว (EMA 50 > 200)`, icon: TrendingUp },
+    { label: "Halal Universe", value: `${halalCount}/${analyzedStocks.length}`, sub: `ผ่านเกณฑ์หนี้ ≤ 33% (36 หุ้นครบ 2 ตลาด)`, icon: ShieldCheck },
+    { label: "Pinned & Active", value: `${favCount}`, sub: heldCount > 0 ? `หุ้นโปรด ${favCount} · 💼 ถือจริง ${heldCount} ตัว` : "หุ้นโปรดที่ปักหมุดไว้บนสุด", icon: Star },
   ];
 }
 
@@ -664,6 +723,157 @@ function StatusBadge({ status }) {
     <span className="inline-flex items-center gap-1.5 rounded-lg bg-yellow-500/20 border border-yellow-400/50 px-2.5 py-1 text-xs font-bold text-yellow-300 shadow-[0_0_10px_rgba(234,179,8,0.18)]">
       <Minus size={13} /> HOLD
     </span>
+  );
+}
+
+// ป้ายสถานะเทรนด์ใหญ่ EMA 50/200 และป้ายจังหวะทอง SUPER BUY
+function TrendBadge({ trendStatusKey, isSuperBuy }) {
+  if (isSuperBuy) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-amber-500/30 to-emerald-500/30 border border-amber-400/70 px-2 py-0.5 text-[10px] font-extrabold text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.3)] animate-pulse">
+        🔥 SUPER BUY
+      </span>
+    );
+  }
+  if (trendStatusKey === "EARLY_UP") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-lg bg-yellow-500/20 border border-yellow-400/50 px-2 py-0.5 text-[10px] font-bold text-yellow-300">
+        ⚡ ต้นรอบขาขึ้น
+      </span>
+    );
+  }
+  if (trendStatusKey === "UP") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-semibold text-emerald-400">
+        📈 ขาขึ้น EMA
+      </span>
+    );
+  }
+  if (trendStatusKey === "WARNING") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-lg bg-orange-500/20 border border-orange-400/50 px-2 py-0.5 text-[10px] font-bold text-orange-300 animate-pulse">
+        ⚠️ เตือนภัย (Death Cross)
+      </span>
+    );
+  }
+  if (trendStatusKey === "DOWN") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 border border-rose-500/30 px-2 py-0.5 text-[10px] font-semibold text-rose-400">
+        📉 ขาลง EMA
+      </span>
+    );
+  }
+  return null;
+}
+
+// 🚨 แผงเรดาร์ "สถานะสำคัญประจำวัน" แสดงไว้บนสุดของหน้าแรก (SUPER BUY / Golden Cross / เตือนภัย Death Cross / ซื้อตอนนี้เลย)
+function PriorityStatusRadar({ stocks, onSelectStock, onNavigateSignals }) {
+  const superBuys = useMemo(() => stocks.filter((s) => s.isSuperBuy), [stocks]);
+  const earlyUps = useMemo(() => stocks.filter((s) => s.trendStatusKey === "EARLY_UP" && s.halal), [stocks]);
+  const warnings = useMemo(() => stocks.filter((s) => s.trendStatusKey === "WARNING"), [stocks]);
+  const buyNows = useMemo(
+    () => stocks.filter((s) => s.timingState === "BUY_NOW" && !s.isSuperBuy).slice(0, 6),
+    [stocks]
+  );
+
+  const renderTickerPills = (list, emptyText, pillClass) => {
+    if (!list.length) {
+      return <p className="text-[11px] text-slate-500 mt-2">{emptyText}</p>;
+    }
+    return (
+      <div className="flex flex-wrap gap-1.5 mt-2">
+        {list.map((s) => (
+          <button
+            key={s.ticker}
+            type="button"
+            onClick={() => onSelectStock(s.ticker)}
+            className={`px-2 py-1 rounded-lg text-[11px] font-bold border transition-all hover:scale-105 ${pillClass}`}
+            title={`${s.companyName} · ราคา ${s.currency}${s.currentPrice.toFixed(2)} · RSI ${s.rsi}`}
+          >
+            {s.market === "TH" ? "🇹🇭" : "🇺🇸"} {s.ticker.replace(".BK", "")}{" "}
+            <span className="opacity-80 font-medium">RSI {s.rsi}</span>
+          </button>
+        ))}
+      </div>
+    );
+  };
+
+  return (
+    <div className="rounded-2xl border border-amber-500/35 bg-gradient-to-r from-[#1A1A26] via-[#131824] to-[#112224] p-4 sm:p-5 shadow-xl space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+        <div className="flex items-center gap-2">
+          <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse shadow-[0_0_8px_rgba(251,191,36,0.9)]" />
+          <h3 className="text-white font-extrabold text-sm sm:text-base">
+            🚨 เรดาร์สถานะสำคัญประจำวัน (Priority Status Radar — อัปเดตสดทั้ง EMA 50/200 + RSI)
+          </h3>
+        </div>
+        <button
+          type="button"
+          onClick={onNavigateSignals}
+          className="text-xs text-emerald-400 hover:text-emerald-300 font-bold flex items-center gap-1"
+        >
+          เปิดหน้าสัญญาณทั้งหมด <ChevronRight size={14} />
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+        {/* 1. SUPER BUY */}
+        <div className="rounded-xl bg-gradient-to-br from-amber-500/15 to-emerald-500/10 border border-amber-400/40 p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-extrabold text-amber-300">🔥 SUPER BUY (จังหวะทอง)</span>
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 font-bold">{superBuys.length} ตัว</span>
+          </div>
+          <p className="text-[10px] text-slate-400 mt-0.5">ฮาลาล + เทรนด์ใหญ่ขาขึ้น + RSI ≤ 35</p>
+          {renderTickerPills(
+            superBuys,
+            "ยังไม่มีหุ้นเข้าจังหวะทองในรอบนี้",
+            "bg-amber-500/20 border-amber-400/60 text-amber-200 hover:bg-amber-500/30"
+          )}
+        </div>
+
+        {/* 2. Golden Cross ต้นรอบขาขึ้น */}
+        <div className="rounded-xl bg-yellow-500/[0.08] border border-yellow-500/35 p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-extrabold text-yellow-300">⚡ ต้นรอบขาขึ้น (Golden Cross)</span>
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-yellow-500/20 text-yellow-200 font-bold">{earlyUps.length} ตัว</span>
+          </div>
+          <p className="text-[10px] text-slate-400 mt-0.5">EMA 50 เพิ่งตัดขึ้นเหนือ EMA 200 (Gap ≤ 3%)</p>
+          {renderTickerPills(
+            earlyUps,
+            "ยังไม่มีหุ้นเพิ่งตัดขึ้นต้นรอบ",
+            "bg-yellow-500/20 border-yellow-400/50 text-yellow-200 hover:bg-yellow-500/30"
+          )}
+        </div>
+
+        {/* 3. ซื้อตอนนี้ได้เลย (Buy Now) */}
+        <div className="rounded-xl bg-emerald-500/[0.08] border border-emerald-500/35 p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-extrabold text-emerald-300">🟢 ซื้อตอนนี้ได้เลย (Buy Now)</span>
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200 font-bold">{buyNows.length} ตัว</span>
+          </div>
+          <p className="text-[10px] text-slate-400 mt-0.5">ราคาย่อใกล้แนวรับ & RRR คุ้มค่าพร้อมเข้า</p>
+          {renderTickerPills(
+            buyNows,
+            "รอจังหวะราคาย่อตัวลงใกล้แนวรับ",
+            "bg-emerald-500/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30"
+          )}
+        </div>
+
+        {/* 4. เตือนภัย Death Cross */}
+        <div className="rounded-xl bg-orange-500/[0.08] border border-orange-500/35 p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-extrabold text-orange-300">⚠️ เตือนภัย (Death Cross)</span>
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-orange-500/20 text-orange-200 font-bold">{warnings.length} ตัว</span>
+          </div>
+          <p className="text-[10px] text-slate-400 mt-0.5">EMA 50 เพิ่งตัดลงใต้ EMA 200 ระวังแรงขาย</p>
+          {renderTickerPills(
+            warnings,
+            "ไม่มีหุ้นส่งสัญญาณเตือนภัยตัดลง",
+            "bg-orange-500/20 border-orange-400/50 text-orange-200 hover:bg-orange-500/30"
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -2253,6 +2463,7 @@ function ControlToolbar({
             onChange={(e) => onSortChange(e.target.value)}
             className="bg-transparent text-xs font-medium text-white outline-none cursor-pointer"
           >
+            <option value="SUPER_BUY_FIRST" className="bg-[#131824]">🔥 สถานะสำคัญก่อน (SUPER BUY → ต้นรอบ → ซื้อเลย)</option>
             <option value="BUY_NOW_FIRST" className="bg-[#131824]">ซื้อตอนนี้ได้เลยก่อน (Buy Now)</option>
             <option value="HELD_FIRST" className="bg-[#131824]">หุ้นที่ถืออยู่ในพอร์ตก่อน</option>
             <option value="RRR_DESC" className="bg-[#131824]">ความคุ้มค่า (RRR) สูงสุด</option>
@@ -2325,9 +2536,12 @@ function StockCard({ stock, onSelect, isFav, onToggleFav, onOpenHoldingModal }) 
             </div>
             <p className="text-slate-400 text-xs mt-0.5 truncate max-w-[200px]">{stock.companyName}</p>
           </div>
-          <div className="flex items-center gap-1.5">
-            <FavoriteButton isFav={isFav} onToggle={onToggleFav} />
-            <StatusBadge status={stock.status} />
+          <div className="flex flex-col items-end gap-1">
+            <div className="flex items-center gap-1.5">
+              <FavoriteButton isFav={isFav} onToggle={onToggleFav} />
+              <StatusBadge status={stock.status} />
+            </div>
+            <TrendBadge trendStatusKey={stock.trendStatusKey} isSuperBuy={stock.isSuperBuy} />
           </div>
         </div>
 
@@ -2435,8 +2649,22 @@ function StockCard({ stock, onSelect, isFav, onToggleFav, onOpenHoldingModal }) 
           </div>
         </div>
 
-        {/* แถบวัด RSI */}
+        {/* แถบวัด RSI + ค่าเส้นเทรนด์ EMA 50 / EMA 200 */}
         <RsiGauge rsi={stock.rsi} />
+        {stock.ema50 > 0 && stock.ema200 > 0 && (
+          <div className="grid grid-cols-2 gap-2 mt-2.5 text-[11px]">
+            <div className="rounded-lg bg-[#090D16]/80 border border-white/5 px-2.5 py-1.5 flex items-center justify-between">
+              <span className="text-slate-400">EMA 50</span>
+              <span className={`font-bold ${stock.ema50 >= stock.ema200 ? "text-emerald-400" : "text-rose-400"}`}>
+                {curr}{stock.ema50.toFixed(2)}
+              </span>
+            </div>
+            <div className="rounded-lg bg-[#090D16]/80 border border-white/5 px-2.5 py-1.5 flex items-center justify-between">
+              <span className="text-slate-400">EMA 200</span>
+              <span className="font-bold text-sky-400">{curr}{stock.ema200.toFixed(2)}</span>
+            </div>
+          </div>
+        )}
 
         {/* กล่อง Stop-Loss & Target พร้อมจำลองตัวเงินกำไร/ขาดทุน */}
         <div className="grid grid-cols-2 gap-2.5 mt-3.5">
@@ -2548,6 +2776,13 @@ function DashboardView({ stocks, indices, chartSeries, quickStats, onSelectStock
 
   return (
     <div className="space-y-6">
+      {/* 🚨 แถวบนสุด: เรดาร์สถานะสำคัญประจำวัน (SUPER BUY / Golden Cross / Buy Now / Death Cross) */}
+      <PriorityStatusRadar
+        stocks={stocks}
+        onSelectStock={onSelectStock}
+        onNavigateSignals={onNavigateSignals}
+      />
+
       {/* แถวที่ 1: 4 กล่องสถิติภาพรวม */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         {quickStats.map((s) => {
@@ -3019,7 +3254,7 @@ function ScreenerView({ stocks, onSelectStock, favorites, onToggleFav, onOpenHol
   const [onlyFav, setOnlyFav] = useState(false);
   const [query, setQuery] = useState("");
   const [marketFilter, setMarketFilter] = useState("ALL");
-  const [sortBy, setSortBy] = useState("BUY_NOW_FIRST");
+  const [sortBy, setSortBy] = useState("SUPER_BUY_FIRST");
 
   const filtered = useMemo(() => {
     const list = stocks.filter((s) => {
@@ -3035,6 +3270,9 @@ function ScreenerView({ stocks, onSelectStock, favorites, onToggleFav, onOpenHol
       const bFav = favorites.includes(b.ticker) ? 1 : 0;
       if (aFav !== bFav) return bFav - aFav;
 
+      if (sortBy === "SUPER_BUY_FIRST") {
+        if (a.priorityScore !== b.priorityScore) return b.priorityScore - a.priorityScore;
+      }
       if (sortBy === "HELD_FIRST") {
         if (a.isHeld !== b.isHeld) return a.isHeld ? -1 : 1;
       }
@@ -3170,6 +3408,9 @@ function ScreenerView({ stocks, onSelectStock, favorites, onToggleFav, onOpenHol
                           RSI {s.rsi}
                         </span>
                       </div>
+                      <div className="mt-1">
+                        <TrendBadge trendStatusKey={s.trendStatusKey} isSuperBuy={s.isSuperBuy} />
+                      </div>
                     </td>
                     <td className="px-4 py-3.5">
                       <div className="flex items-center gap-1.5">
@@ -3214,7 +3455,7 @@ function SignalsView({ stocks, onSelectStock, favorites, onToggleFav, onOpenHold
   const [onlyHalal, setOnlyHalal] = useState(false);
   const [onlyFav, setOnlyFav] = useState(false);
   const [query, setQuery] = useState("");
-  const [sortBy, setSortBy] = useState("BUY_NOW_FIRST");
+  const [sortBy, setSortBy] = useState("SUPER_BUY_FIRST");
 
   const signalCounts = useMemo(() => {
     return {
@@ -3241,6 +3482,9 @@ function SignalsView({ stocks, onSelectStock, favorites, onToggleFav, onOpenHold
       const bFav = favorites.includes(b.ticker) ? 1 : 0;
       if (aFav !== bFav) return bFav - aFav;
 
+      if (sortBy === "SUPER_BUY_FIRST") {
+        if (a.priorityScore !== b.priorityScore) return b.priorityScore - a.priorityScore;
+      }
       if (sortBy === "HELD_FIRST") {
         if (a.isHeld !== b.isHeld) return a.isHeld ? -1 : 1;
       }
@@ -3377,6 +3621,7 @@ function StockDetailView({
           </div>
         </div>
         <div className="flex items-center gap-2.5 flex-wrap">
+          <TrendBadge trendStatusKey={stock.trendStatusKey} isSuperBuy={stock.isSuperBuy} />
           <WorthinessBadge worthLabel={stock.worthLabel} worthTone={stock.worthTone} />
           <Pill tone={stock.halal ? "halal" : "nonhalal"}>
             <ShieldCheck size={13} /> {stock.label} (หนี้ {stock.debtRatio.toFixed(1)}%)
@@ -3528,7 +3773,16 @@ function StockDetailView({
           </div>
         </div>
         
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="rounded-xl bg-black/30 border border-indigo-500/20 p-4">
+            <p className="text-indigo-300 text-xs font-bold uppercase mb-2">📈 บทวิเคราะห์เทรนด์ EMA & ข่าวล่าสุด</p>
+            <p className="text-slate-200 text-sm leading-relaxed whitespace-pre-wrap">{stock.aiSummary || "กำลังอัปเดตบทวิเคราะห์เทรนด์..."}</p>
+            {stock.ema50 > 0 && stock.ema200 > 0 && (
+              <p className="text-[11px] text-slate-400 mt-2 pt-2 border-t border-white/5">
+                EMA 50: <strong className="text-emerald-400">{curr}{stock.ema50.toFixed(2)}</strong> · EMA 200: <strong className="text-sky-400">{curr}{stock.ema200.toFixed(2)}</strong> (Gap {stock.gapPercent >= 0 ? "+" : ""}{stock.gapPercent}%)
+              </p>
+            )}
+          </div>
           <div className="rounded-xl bg-black/30 border border-white/5 p-4">
             <p className="text-teal-400 text-xs font-bold uppercase mb-2">🏢 ภาพรวมธุรกิจและรายได้หลัก (Business)</p>
             <p className="text-slate-200 text-sm leading-relaxed whitespace-pre-wrap">{stock.aiBusiness}</p>
@@ -3731,8 +3985,8 @@ export default function HalalDashboard() {
               <Moon size={18} className="text-emerald-400" />
             </div>
             <div>
-              <p className="text-white font-bold text-sm leading-tight">Halal Markets PRO</p>
-              <p className="text-slate-500 text-[11px] leading-tight">BDS-Free & AI Buddy Desk</p>
+              <p className="text-white font-bold text-sm leading-tight">Halal Trend PRO</p>
+              <p className="text-slate-500 text-[11px] leading-tight">All-in-One · EMA + RSI</p>
             </div>
           </div>
           <div className="flex lg:hidden items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-1 bg-white/5">
