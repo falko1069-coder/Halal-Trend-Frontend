@@ -6,7 +6,7 @@ import {
   LayoutGrid, ShieldCheck, Activity, TrendingUp, TrendingDown, Minus, Search, ChevronRight,
   ChevronLeft, Moon, BarChart3, Wallet, ArrowUpRight, ArrowDownRight, CircleDot, Filter,
   ShieldAlert, Target, Gauge, Info, AlertTriangle, RefreshCw, Sparkles, ArrowUpDown, Globe,
-  CheckCircle2, Star
+  CheckCircle2, Star, Cloud, CloudOff, Lock, Unlock, LogOut
 } from "lucide-react";
 
 // ===========================================================================
@@ -70,7 +70,42 @@ const RAW_STOCKS = [
 
 const VALID_TICKERS = RAW_STOCKS.map((s) => s.ticker);
 
-const API_URL = "https://halal-trend-backend.onrender.com/api/stocks";
+const API_BASE = "https://halal-trend-backend.onrender.com";
+const API_URL = `${API_BASE}/api/stocks`;
+const PORTFOLIO_API_URL = `${API_BASE}/api/portfolio`;
+const CLOUD_PIN_STORAGE_KEY = "halal_cloud_sync_pin";
+
+async function fetchCloudPortfolio(pin) {
+  const res = await fetch(PORTFOLIO_API_URL, {
+    method: "GET",
+    headers: { "x-sync-pin": pin },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) {
+    const err = new Error(data.error || `เชื่อมต่อ Cloud Sync ไม่สำเร็จ (HTTP ${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+async function saveCloudPortfolio(pin, payload) {
+  const res = await fetch(PORTFOLIO_API_URL, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      "x-sync-pin": pin,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) {
+    const err = new Error(data.error || `บันทึกข้อมูลขึ้น Cloud ไม่สำเร็จ (HTTP ${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
 
 async function fetchMarketData() {
   try {
@@ -1112,6 +1147,247 @@ function SearchableStockSelect({
   );
 }
 
+// ☁️ หน้าต่างตั้งค่าซิงค์ข้อมูลพอร์ตข้ามอุปกรณ์ (Guest Mode + PIN Protection)
+function CloudSyncModal({
+  isOpen,
+  onClose,
+  syncPin,
+  syncStatus,
+  syncError,
+  lastCloudSyncAt,
+  onConnectPin,
+  onPullFromCloud,
+  onPushToCloud,
+  onDisconnect,
+}) {
+  const [pinInput, setPinInput] = useState("");
+  const [showPin, setShowPin] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [localError, setLocalError] = useState("");
+  const [actionMessage, setActionMessage] = useState("");
+
+  useEffect(() => {
+    if (isOpen) {
+      setLocalError("");
+      setActionMessage("");
+      setPinInput("");
+    }
+  }, [isOpen]);
+
+  if (!isOpen) return null;
+
+  const isConnected = Boolean(syncPin);
+
+  const handleSubmitPin = async (e) => {
+    e.preventDefault();
+    const clean = pinInput.trim();
+    if (!clean) {
+      setLocalError("กรุณากรอกรหัส PIN ที่ตั้งไว้ใน Render");
+      return;
+    }
+    setIsSubmitting(true);
+    setLocalError("");
+    setActionMessage("");
+    try {
+      const msg = await onConnectPin(clean);
+      setActionMessage(msg || "เชื่อมต่อและซิงค์ข้อมูลเรียบร้อยแล้ว!");
+      setPinInput("");
+    } catch (err) {
+      setLocalError(err.message || "รหัส PIN ไม่ถูกต้อง หรือเซิร์ฟเวอร์ยังไม่พร้อม");
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleManualPull = async () => {
+    setIsSubmitting(true);
+    setLocalError("");
+    setActionMessage("");
+    try {
+      const msg = await onPullFromCloud();
+      setActionMessage(msg || "ดึงข้อมูลล่าสุดจาก Cloud เรียบร้อยแล้ว");
+    } catch (err) {
+      setLocalError(err.message || "ดึงข้อมูลจาก Cloud ไม่สำเร็จ");
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleManualPush = async () => {
+    setIsSubmitting(true);
+    setLocalError("");
+    setActionMessage("");
+    try {
+      const msg = await onPushToCloud();
+      setActionMessage(msg || "บันทึกข้อมูลเครื่องนี้ขึ้น Cloud เรียบร้อยแล้ว");
+    } catch (err) {
+      setLocalError(err.message || "บันทึกขึ้น Cloud ไม่สำเร็จ");
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+      onClick={onClose}
+    >
+      <div
+        className="bg-[#131824] border border-sky-500/35 rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-4"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between border-b border-white/10 pb-3">
+          <div className="flex items-center gap-2.5">
+            <div className={`p-2 rounded-xl border ${isConnected ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-400" : "bg-sky-500/15 border-sky-500/35 text-sky-400"}`}>
+              {isConnected ? <Cloud size={18} /> : <Lock size={18} />}
+            </div>
+            <div>
+              <h3 className="text-base font-extrabold text-white">
+                {isConnected ? "☁️ Cloud Sync เปิดใช้งานอยู่" : "🔐 เชื่อมต่อ Cloud Sync (ข้ามเครื่อง)"}
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {isConnected
+                  ? "ซิงค์เงินสด หุ้นที่ถือ หุ้นโปรด และปันผลอัตโนมัติผ่าน MongoDB"
+                  : "โหมดผู้เยี่ยมชม (Guest): ข้อมูลจะเก็บเฉพาะในเครื่องนี้"}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white text-xs"
+          >
+            ✕ ปิด
+          </button>
+        </div>
+
+        {!isConnected ? (
+          <form onSubmit={handleSubmitPin} className="space-y-3.5">
+            <div className="rounded-xl bg-[#090D16] border border-white/10 p-3 text-xs text-slate-300 leading-relaxed space-y-1">
+              <p className="font-bold text-sky-300">วิธีใช้งานซิงค์ คอม ↔ iPad ↔ มือถือ:</p>
+              <p>1. กรอกรหัส <strong className="text-white">SYNC_PIN</strong> ที่ตั้งไว้ใน Render แค่ครั้งแรกครั้งเดียวต่อเบราว์เซอร์</p>
+              <p>2. ระบบจะจำรหัสไว้และซิงค์พอร์ตให้อัตโนมัติทุกครั้งที่เปิดเว็บหรือแก้ไขข้อมูล</p>
+              <p className="text-[11px] text-slate-400 pt-1">
+                * คนนอกที่ไม่มี PIN ยังเปิดดูกราฟและลองใช้งานได้ตามปกติ แต่จะไม่เห็นและแก้พอร์ตจริงของคุณไม่ได้
+              </p>
+            </div>
+
+            <div>
+              <label className="text-xs text-slate-300 font-semibold block mb-1.5">
+                รหัส PIN ส่วนตัว (SYNC_PIN)
+              </label>
+              <div className="flex items-center gap-2 bg-[#090D16] border border-white/15 rounded-xl px-3.5 py-2.5 focus-within:border-sky-500 transition-all">
+                <Lock size={15} className="text-slate-400 shrink-0" />
+                <input
+                  type={showPin ? "text" : "password"}
+                  value={pinInput}
+                  onChange={(e) => setPinInput(e.target.value)}
+                  placeholder="กรอกรหัส PIN ของคุณ..."
+                  autoFocus
+                  className="w-full bg-transparent text-sm font-bold text-white outline-none placeholder-slate-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPin((v) => !v)}
+                  className="text-[11px] text-slate-400 hover:text-white shrink-0"
+                >
+                  {showPin ? "ซ่อน" : "แสดง"}
+                </button>
+              </div>
+            </div>
+
+            {(localError || syncError) && (
+              <div className="rounded-xl bg-rose-500/15 border border-rose-500/40 px-3 py-2 text-xs text-rose-300 font-semibold">
+                ⚠️ {localError || syncError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={isSubmitting}
+              className="w-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-extrabold text-xs py-2.5 rounded-xl transition-all flex items-center justify-center gap-2"
+            >
+              <Unlock size={14} />
+              {isSubmitting ? "กำลังตรวจสอบรหัส PIN และซิงค์ข้อมูล..." : "ปลดล็อกและเชื่อมต่อ Cloud Sync"}
+            </button>
+          </form>
+        ) : (
+          <div className="space-y-3.5">
+            <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3.5 text-xs space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-300">สถานะปัจจุบัน:</span>
+                <span className="font-bold text-emerald-300">
+                  {syncStatus === "saving"
+                    ? "⏳ กำลังบันทึกขึ้น Cloud..."
+                    : syncStatus === "loading"
+                    ? "⏳ กำลังดึงข้อมูลจาก Cloud..."
+                    : syncStatus === "error"
+                    ? "⚠️ ซิงค์ขัดข้องชั่วคราว"
+                    : "✅ ซิงค์ตรงกันแล้ว (Auto-Sync)"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-300">อัปเดต Cloud ล่าสุด:</span>
+                <span className="font-semibold text-white">
+                  {lastCloudSyncAt ? new Date(lastCloudSyncAt).toLocaleString("th-TH") : "เพิ่งเชื่อมต่อ"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-300">ข้อมูลที่ซิงค์:</span>
+                <span className="text-emerald-200 font-medium">เงินสด · หุ้นที่ถือ · หุ้นโปรด · ปันผล</span>
+              </div>
+            </div>
+
+            {(localError || syncError) && (
+              <div className="rounded-xl bg-rose-500/15 border border-rose-500/40 px-3 py-2 text-xs text-rose-300 font-semibold">
+                ⚠️ {localError || syncError}
+              </div>
+            )}
+
+            {actionMessage && (
+              <div className="rounded-xl bg-emerald-500/15 border border-emerald-500/40 px-3 py-2 text-xs text-emerald-300 font-semibold">
+                ✅ {actionMessage}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={handleManualPull}
+                className="py-2.5 px-3 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 disabled:opacity-50 border border-sky-400/40 text-sky-200 font-bold text-xs transition-all"
+              >
+                ⬇️ ดึงข้อมูลล่าสุดจาก Cloud
+              </button>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={handleManualPush}
+                className="py-2.5 px-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-50 border border-emerald-400/40 text-emerald-200 font-bold text-xs transition-all"
+              >
+                ⬆️ บันทึกขึ้น Cloud ทันที
+              </button>
+            </div>
+
+            <div className="pt-2 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => {
+                  onDisconnect();
+                  onClose();
+                }}
+                className="w-full py-2 px-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 font-bold text-xs transition-all flex items-center justify-center gap-1.5"
+              >
+                <LogOut size={13} /> ออกจากระบบ Cloud Sync บนเครื่องนี้ (สลับเป็น Guest)
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // 💼 หน้าต่างป๊อปอัปบันทึก/แก้ไข "หุ้นที่ฉันซื้อถืออยู่จริง (Position Editor Modal)"
 function HoldingEditorModal({ stock, allStocks = [], onClose, onSaveHolding, onRemoveHolding }) {
   const [activeTicker, setActiveTicker] = useState(stock?.ticker || "");
@@ -1302,7 +1578,7 @@ function HoldingEditorModal({ stock, allStocks = [], onClose, onSaveHolding, onR
 
 // 💼 แผงควบคุม "เงินสดในมือของฉัน (My Portfolio Cash)" พร้อมเรทแลกเปลี่ยน THB/USD
 // แก้ไขให้เวลาลบตัวเลขจนหมด ช่องจะว่างเปล่าเหมือนโปรเจกต์ 2 (ไม่เด้งเลข 0 อัตโนมัติ)
-function PortfolioCashBar({ portfolio, onUpdatePortfolio, heldCount, onOpenPortfolioTab }) {
+function PortfolioCashBar({ portfolio, onUpdatePortfolio, heldCount, onOpenPortfolioTab, syncPin, syncStatus, onOpenSyncModal }) {
   const handleRawInputChange = (field, rawVal) => {
     onUpdatePortfolio({ ...portfolio, [field]: rawVal });
   };
@@ -1323,9 +1599,26 @@ function PortfolioCashBar({ portfolio, onUpdatePortfolio, heldCount, onOpenPortf
               <h3 className="text-white font-bold text-sm">
                 พอร์ตเงินสดในมือ & คำนวณขนาดไม้ลงทุนอัตโนมัติ (รองรับทั้ง ฿ และ $)
               </h3>
-              <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                Auto-Saved
-              </span>
+              <button
+                type="button"
+                onClick={onOpenSyncModal}
+                className={`text-[10px] px-2.5 py-0.5 rounded-full border font-semibold transition-all inline-flex items-center gap-1 ${
+                  syncPin
+                    ? syncStatus === "saving" || syncStatus === "loading"
+                      ? "bg-sky-500/20 text-sky-300 border-sky-400/40"
+                      : syncStatus === "error"
+                      ? "bg-rose-500/20 text-rose-300 border-rose-400/40"
+                      : "bg-emerald-500/20 text-emerald-300 border-emerald-400/40 hover:bg-emerald-500/30"
+                    : "bg-white/5 text-slate-300 border-white/15 hover:border-sky-400/40 hover:text-sky-300"
+                }`}
+                title="คลิกเพื่อตั้งค่าหรือเช็คสถานะ Cloud Sync"
+              >
+                {syncPin ? (
+                  syncStatus === "saving" ? "☁️ กำลังบันทึก..." : syncStatus === "loading" ? "☁️ กำลังซิงค์..." : syncStatus === "error" ? "⚠️ Cloud Sync พลาด" : "☁️ Cloud Synced"
+                ) : (
+                  "🔒 Guest Mode · เชื่อมต่อ Cloud Sync"
+                )}
+              </button>
               <button
                 type="button"
                 onClick={onOpenPortfolioTab}
@@ -3819,6 +4112,24 @@ export default function HalalDashboard() {
   const [error, setError] = useState(null);
   const hasLoadedRef = useRef(false);
 
+  // ☁️ สถานะ Cloud Sync (Guest Mode + PIN)
+  const [syncPin, setSyncPin] = useState(() => {
+    try {
+      return localStorage.getItem(CLOUD_PIN_STORAGE_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
+  const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
+  const [syncStatus, setSyncStatus] = useState("idle"); // idle | loading | saving | synced | error
+  const [syncError, setSyncError] = useState("");
+  const [lastCloudSyncAt, setLastCloudSyncAt] = useState(0);
+
+  const isCloudHydratedRef = useRef(false);
+  const suppressNextAutoSaveRef = useRef(false);
+  const lastCloudPullRef = useRef(0);
+  const autoSaveTimerRef = useRef(null);
+
   const [favorites, setFavorites] = useState(() => {
     try {
       const saved = localStorage.getItem("halal_fav_tickers");
@@ -3919,6 +4230,188 @@ export default function HalalDashboard() {
       return next;
     });
   }, []);
+
+  // เก็บข้อมูลล่าสุดไว้ใน ref เพื่อให้ฟังก์ชัน sync อ่านค่าปัจจุบันได้เสมอโดยไม่เกิดลูป re-render
+  const latestLocalStateRef = useRef({ portfolio, holdings, favorites, purificationLogs });
+  useEffect(() => {
+    latestLocalStateRef.current = { portfolio, holdings, favorites, purificationLogs };
+  }, [portfolio, holdings, favorites, purificationLogs]);
+
+  const applyCloudSnapshotToLocal = useCallback((cloudData) => {
+    if (!cloudData) return;
+    suppressNextAutoSaveRef.current = true;
+
+    const mergedPortfolio = {
+      thCash: "50000",
+      usCash: "1500",
+      baseAllocPct: 15,
+      fxRate: "34.5",
+      ...(cloudData.portfolio && typeof cloudData.portfolio === "object" ? cloudData.portfolio : {}),
+    };
+    const nextHoldings =
+      cloudData.holdings && typeof cloudData.holdings === "object" ? cloudData.holdings : {};
+    const rawFavs = Array.isArray(cloudData.favorites)
+      ? cloudData.favorites.filter((t) => VALID_TICKERS.includes(t))
+      : [];
+    const nextFavorites = rawFavs.length > 0 ? rawFavs : ["TSM", "BDMS.BK"];
+    const nextLogs = Array.isArray(cloudData.purificationLogs) ? cloudData.purificationLogs : [];
+
+    setPortfolio(mergedPortfolio);
+    setHoldings(nextHoldings);
+    setFavorites(nextFavorites);
+    setPurificationLogs(nextLogs);
+
+    try {
+      localStorage.setItem("halal_portfolio_cash", JSON.stringify(mergedPortfolio));
+      localStorage.setItem("halal_active_holdings", JSON.stringify(nextHoldings));
+      localStorage.setItem("halal_fav_tickers", JSON.stringify(nextFavorites));
+      localStorage.setItem("halal_purification_logs", JSON.stringify(nextLogs));
+    } catch {}
+  }, []);
+
+  const handleDisconnectCloud = useCallback(() => {
+    clearTimeout(autoSaveTimerRef.current);
+    isCloudHydratedRef.current = false;
+    setSyncPin("");
+    setSyncStatus("idle");
+    setSyncError("");
+    setLastCloudSyncAt(0);
+    try {
+      localStorage.removeItem(CLOUD_PIN_STORAGE_KEY);
+    } catch {}
+  }, []);
+
+  const pullPortfolioWithPin = useCallback(
+    async (pinToUse, { pushIfEmpty = true } = {}) => {
+      if (!pinToUse) return "";
+      setSyncStatus("loading");
+      setSyncError("");
+      try {
+        const res = await fetchCloudPortfolio(pinToUse);
+        lastCloudPullRef.current = Date.now();
+
+        if (res.exists && res.data) {
+          applyCloudSnapshotToLocal(res.data);
+          isCloudHydratedRef.current = true;
+          setLastCloudSyncAt(res.data.updatedAt || Date.now());
+          setSyncStatus("synced");
+          return "ดึงข้อมูลพอร์ตล่าสุดจาก Cloud สำเร็จ!";
+        }
+
+        // หากบน MongoDB ยังไม่เคยมีข้อมูลมาก่อน ให้บันทึกข้อมูลของเครื่องนี้ขึ้นไปเป็นค่าตั้งต้นทันที
+        if (pushIfEmpty) {
+          const saved = await saveCloudPortfolio(pinToUse, latestLocalStateRef.current);
+          isCloudHydratedRef.current = true;
+          setLastCloudSyncAt(saved.updatedAt || Date.now());
+          setSyncStatus("synced");
+          return "บันทึกข้อมูลเครื่องนี้ขึ้น Cloud เป็นครั้งแรกเรียบร้อยแล้ว!";
+        }
+
+        isCloudHydratedRef.current = true;
+        setSyncStatus("synced");
+        return "เชื่อมต่อ Cloud สำเร็จ";
+      } catch (err) {
+        if (err.status === 401) {
+          // รหัส PIN ในเครื่องไม่ตรงกับบน Render แล้ว -> สลับกลับ Guest Mode
+          handleDisconnectCloud();
+          setSyncError("รหัส PIN ไม่ถูกต้อง หรือมีการเปลี่ยนรหัสใหม่บน Render");
+          throw err;
+        }
+        setSyncStatus("error");
+        setSyncError(err.message || "เชื่อมต่อ Cloud Sync ไม่สำเร็จ");
+        throw err;
+      }
+    },
+    [applyCloudSnapshotToLocal, handleDisconnectCloud]
+  );
+
+  const handleConnectPin = useCallback(
+    async (inputPin) => {
+      const msg = await pullPortfolioWithPin(inputPin, { pushIfEmpty: true });
+      setSyncPin(inputPin);
+      try {
+        localStorage.setItem(CLOUD_PIN_STORAGE_KEY, inputPin);
+      } catch {}
+      return msg;
+    },
+    [pullPortfolioWithPin]
+  );
+
+  const handleManualPushToCloud = useCallback(async () => {
+    if (!syncPin) return "";
+    clearTimeout(autoSaveTimerRef.current);
+    setSyncStatus("saving");
+    setSyncError("");
+    try {
+      const res = await saveCloudPortfolio(syncPin, latestLocalStateRef.current);
+      isCloudHydratedRef.current = true;
+      setLastCloudSyncAt(res.updatedAt || Date.now());
+      setSyncStatus("synced");
+      return "บันทึกข้อมูลเครื่องนี้ขึ้น Cloud เรียบร้อยแล้ว!";
+    } catch (err) {
+      if (err.status === 401) handleDisconnectCloud();
+      setSyncStatus("error");
+      setSyncError(err.message || "บันทึกขึ้น Cloud ไม่สำเร็จ");
+      throw err;
+    }
+  }, [syncPin, handleDisconnectCloud]);
+
+  // 1) โหลดข้อมูลจาก Cloud อัตโนมัติเมื่อเปิดเว็บ (หากเครื่องนี้เคยใส่ PIN ไว้แล้ว)
+  useEffect(() => {
+    if (!syncPin || isCloudHydratedRef.current) return;
+    pullPortfolioWithPin(syncPin, { pushIfEmpty: true }).catch(() => {});
+  }, [syncPin, pullPortfolioWithPin]);
+
+  // 2) Auto-Save ขึ้น MongoDB อัตโนมัติ (หน่วง 800ms หลังพิมพ์เสร็จ เพื่อไม่ยิงเซิร์ฟเวอร์ถี่เกินไป)
+  useEffect(() => {
+    if (!syncPin || !isCloudHydratedRef.current) return;
+    if (suppressNextAutoSaveRef.current) {
+      suppressNextAutoSaveRef.current = false;
+      return;
+    }
+
+    setSyncStatus("saving");
+    clearTimeout(autoSaveTimerRef.current);
+    autoSaveTimerRef.current = setTimeout(async () => {
+      try {
+        const res = await saveCloudPortfolio(syncPin, {
+          portfolio,
+          holdings,
+          favorites,
+          purificationLogs,
+        });
+        setLastCloudSyncAt(res.updatedAt || Date.now());
+        setSyncStatus("synced");
+        setSyncError("");
+      } catch (err) {
+        if (err.status === 401) {
+          handleDisconnectCloud();
+          setSyncError("รหัส PIN หมดอายุหรือถูกเปลี่ยน กรุณากรอกใหม่");
+        } else {
+          setSyncStatus("error");
+          setSyncError(err.message || "บันทึกขึ้น Cloud ไม่สำเร็จ");
+        }
+      }
+    }, 800);
+
+    return () => clearTimeout(autoSaveTimerRef.current);
+  }, [syncPin, portfolio, holdings, favorites, purificationLogs, handleDisconnectCloud]);
+
+  // 3) ดึงข้อมูลล่าสุดจาก Cloud อัตโนมัติเมื่อสลับกลับมาเปิดแท็บนี้ (เช่น แก้บนคอมแล้วหยิบ iPad ขึ้นมาดู)
+  useEffect(() => {
+    if (!syncPin) return;
+    const handleVisibility = () => {
+      if (
+        document.visibilityState === "visible" &&
+        isCloudHydratedRef.current &&
+        Date.now() - lastCloudPullRef.current > 15000
+      ) {
+        pullPortfolioWithPin(syncPin, { pushIfEmpty: false }).catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => document.removeEventListener("visibilitychange", handleVisibility);
+  }, [syncPin, pullPortfolioWithPin]);
 
   const loadData = useCallback(async (isSilent = false) => {
     if (!isSilent && !hasLoadedRef.current) setIsLoading(true);
@@ -4024,13 +4517,42 @@ export default function HalalDashboard() {
           })}
         </nav>
 
-        <div className="hidden lg:block mt-auto rounded-xl border border-white/5 p-3.5 bg-[#090D16]">
-          <div className="flex items-center gap-2 text-xs font-medium text-emerald-400 mb-1">
-            <Sparkles size={13} /> BDS-Free & AI Buddy
+        <div className="hidden lg:block mt-auto space-y-2.5">
+          <button
+            type="button"
+            onClick={() => setIsSyncModalOpen(true)}
+            className={`w-full rounded-xl border p-3 text-left transition-all ${
+              syncPin
+                ? syncStatus === "error"
+                  ? "bg-rose-500/10 border-rose-500/35 hover:border-rose-400"
+                  : "bg-emerald-500/10 border-emerald-500/35 hover:border-emerald-400"
+                : "bg-[#090D16] border-white/10 hover:border-sky-500/40"
+            }`}
+          >
+            <div className="flex items-center justify-between text-xs font-bold">
+              <span className={`flex items-center gap-1.5 ${syncPin ? (syncStatus === "error" ? "text-rose-300" : "text-emerald-300") : "text-sky-300"}`}>
+                {syncPin ? <Cloud size={14} /> : <CloudOff size={14} />}
+                {syncPin ? "Cloud Sync: เชื่อมต่อแล้ว" : "Cloud Sync (Guest)"}
+              </span>
+              <span className="text-[10px] text-slate-400">ตั้งค่า</span>
+            </div>
+            <p className="text-[10px] text-slate-400 mt-1 leading-snug">
+              {syncPin
+                ? syncStatus === "saving"
+                  ? "กำลังบันทึกพอร์ตขึ้น MongoDB..."
+                  : "ซิงค์พอร์ตข้ามคอม / iPad อัตโนมัติ"
+                : "คลิกใส่ PIN เพื่อซิงค์พอร์ตข้ามเครื่อง"}
+            </p>
+          </button>
+
+          <div className="rounded-xl border border-white/5 p-3.5 bg-[#090D16]">
+            <div className="flex items-center gap-2 text-xs font-medium text-emerald-400 mb-1">
+              <Sparkles size={13} /> BDS-Free & AI Buddy
+            </div>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              คัดกรองเฉพาะหุ้นเมกะเทรนด์โลกที่คลีนจาก BDS และผ่านเกณฑ์ฮาลาล พร้อมระบบจัดสรรเงินข้ามตลาด (฿/$)
+            </p>
           </div>
-          <p className="text-[11px] text-slate-400 leading-relaxed">
-            คัดกรองเฉพาะหุ้นเมกะเทรนด์โลกที่คลีนจาก BDS และผ่านเกณฑ์ฮาลาล พร้อมระบบจัดสรรเงินข้ามตลาด (฿/$)
-          </p>
         </div>
       </aside>
 
@@ -4047,7 +4569,35 @@ export default function HalalDashboard() {
               </p>
             </div>
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setIsSyncModalOpen(true)}
+                className={`flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-all ${
+                  syncPin
+                    ? syncStatus === "saving" || syncStatus === "loading"
+                      ? "bg-sky-500/15 border-sky-400/40 text-sky-300"
+                      : syncStatus === "error"
+                      ? "bg-rose-500/15 border-rose-400/40 text-rose-300"
+                      : "bg-emerald-500/15 border-emerald-400/40 text-emerald-300 hover:bg-emerald-500/25"
+                    : "bg-[#131824] border-white/10 text-slate-300 hover:border-sky-400/40 hover:text-sky-300"
+                }`}
+                title="ซิงค์พอร์ตข้ามเครื่องผ่าน MongoDB"
+              >
+                {syncPin ? <Cloud size={13} /> : <Lock size={13} />}
+                <span>
+                  {syncPin
+                    ? syncStatus === "saving"
+                      ? "กำลังซิงค์..."
+                      : syncStatus === "loading"
+                      ? "กำลังโหลด Cloud..."
+                      : syncStatus === "error"
+                      ? "ซิงค์พลาด"
+                      : "Cloud Synced"
+                    : "Cloud Sync"}
+                </span>
+              </button>
+
               <button
                 onClick={() => loadData(true)}
                 className="flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 bg-[#131824] hover:border-emerald-500/40 text-xs text-slate-300 transition-all"
@@ -4071,6 +4621,9 @@ export default function HalalDashboard() {
             onUpdatePortfolio={handleUpdatePortfolio}
             heldCount={heldCount}
             onOpenPortfolioTab={() => handleNavClick("myportfolio")}
+            syncPin={syncPin}
+            syncStatus={syncStatus}
+            onOpenSyncModal={() => setIsSyncModalOpen(true)}
           />
         )}
 
@@ -4152,6 +4705,20 @@ export default function HalalDashboard() {
             onRemoveHolding={handleRemoveHolding}
           />
         )}
+
+        {/* ☁️ ป๊อปอัปเชื่อมต่อ/จัดการ Cloud Sync ข้ามเครื่อง (Guest Mode + PIN) */}
+        <CloudSyncModal
+          isOpen={isSyncModalOpen}
+          onClose={() => setIsSyncModalOpen(false)}
+          syncPin={syncPin}
+          syncStatus={syncStatus}
+          syncError={syncError}
+          lastCloudSyncAt={lastCloudSyncAt}
+          onConnectPin={handleConnectPin}
+          onPullFromCloud={() => pullPortfolioWithPin(syncPin, { pushIfEmpty: false })}
+          onPushToCloud={handleManualPushToCloud}
+          onDisconnect={handleDisconnectCloud}
+        />
       </main>
     </div>
   );
