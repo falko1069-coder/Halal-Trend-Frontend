@@ -459,7 +459,9 @@ function buildQuickStats(analyzedStocks, favCount) {
   const superBuyCount = analyzedStocks.filter((s) => s.isSuperBuy).length;
   const earlyUpCount = analyzedStocks.filter((s) => s.trendStatusKey === "EARLY_UP" && s.halal).length;
   const uptrendCount = analyzedStocks.filter((s) => s.trendStatusKey === "EARLY_UP" || s.trendStatusKey === "UP").length;
-  const buyNowCount = analyzedStocks.filter((s) => s.timingState === "BUY_NOW").length;
+  const buyNowCount = analyzedStocks.filter(
+    (s) => s.timingState === "BUY_NOW" && s.trendStatusKey !== "WARNING"
+  ).length;
   const heldCount = analyzedStocks.filter((s) => s.isHeld).length;
 
   return [
@@ -807,7 +809,10 @@ function PriorityStatusRadar({ stocks, onSelectStock, onNavigateSignals }) {
   const earlyUps = useMemo(() => stocks.filter((s) => s.trendStatusKey === "EARLY_UP" && s.halal), [stocks]);
   const warnings = useMemo(() => stocks.filter((s) => s.trendStatusKey === "WARNING"), [stocks]);
   const buyNows = useMemo(
-    () => stocks.filter((s) => s.timingState === "BUY_NOW" && !s.isSuperBuy).slice(0, 6),
+    () =>
+      stocks
+        .filter((s) => s.timingState === "BUY_NOW" && !s.isSuperBuy && s.trendStatusKey !== "WARNING")
+        .slice(0, 6),
     [stocks]
   );
 
